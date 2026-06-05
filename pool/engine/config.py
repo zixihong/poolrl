@@ -33,12 +33,13 @@ class PhysicsConfig:
     max_sim_seconds: float = 30.0  # hard guard so a shot always terminates
 
     # Speed mapping: power in [0,1] -> launch speed (table units / sim second).
-    max_shot_speed: float = 220.0
+    # Tuned so a full-power break reaches the rails and scatters convincingly.
+    max_shot_speed: float = 320.0
 
     # Friction: a constant rolling deceleration (guarantees rest) plus a small
-    # linear drag term. Tuned so a hard shot travels ~1.5 table lengths.
-    roll_decel: float = 120.0  # table units / s^2
-    linear_drag: float = 0.4  # per second
+    # linear drag term. Tuned so a hard shot travels well over a table length.
+    roll_decel: float = 80.0  # table units / s^2
+    linear_drag: float = 0.25  # per second
     rest_speed: float = 1.2  # below this a ball is snapped to rest
     rest_kinetic_energy: float = 1.0  # total KE below which the shot is at rest
 

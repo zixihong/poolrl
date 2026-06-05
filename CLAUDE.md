@@ -46,7 +46,12 @@ engine/            headless, numpy only, deterministic
   simulate.py      simulate_shot(...) -> ShotResult   (pure physics, no rules)
   rules.py         evaluate(state, result, cfg) -> state'   (8-ball rules, pure)
   game.py          PoolGame facade: reset / legal_action / apply_shot / current_legal_targets
-ui/                pygame (rendering + input)   [not built yet]
+ui/                pygame (rendering + input) — playable: `python -m pool.ui.app`
+  theme.py         the ONLY table-units->pixels mapping + palette
+  render.py        table, balls (solids/stripes), pockets, diamonds, cue, HUD
+  aim.py           predictive guideline: cushion reflections + ghost ball (geometry, not the sim)
+  animate.py       plays back ShotResult.frames
+  app.py           main loop + screen state machine (place/aim/animate/over)
 tools/             headless scripts: sanity_physics, sanity_rules, selfplay, bench
 tests/             pytest (incl. the no-pygame import guard)
 ```
@@ -82,9 +87,10 @@ tests/             pytest (incl. the no-pygame import guard)
 
 ## Known issues / next steps
 
-- **P5 (next): build `pool/ui/`** — pygame window, render the table/balls/cue,
-  mouse aim + power + spin, animate `ShotResult.frames`, ball-in-hand placement,
-  win/loss screen. Then **P6**: aim guideline (cushion reflections + ghost ball).
+- **P5/P6 done:** `pool/ui/` is a complete, playable pygame game (mouse aim,
+  drag-power, spin, ball-in-hand, animation, aim guideline with reflections +
+  ghost ball, HUD, win/loss screen). Run `python -m pool.ui.app`.
+- **Next: P7 — the Gymnasium RL env** over `PoolGame.apply_shot(...)`. See PLAN.md.
 - **RL throughput:** the self-play bench runs ~30 shots/sec. Fine for humans, slow
   for RL. The per-substep Python loops in `physics.py` are the bottleneck;
   vectorize when we start the RL phase (P7). Not a correctness issue.

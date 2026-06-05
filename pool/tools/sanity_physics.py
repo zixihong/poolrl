@@ -89,13 +89,13 @@ def check_travel_distance():
     """Calibration: a hard (no-rail) shot's stopping distance is ~1+ table length."""
     pcfg = PhysicsConfig()
     # Roll along the table mid-line (y=25 avoids the side pockets at x=50) at a
-    # high-but-not-full power that stops before the far rail (clean read, no bounce).
-    table = TableState([_ball(0, 10.0, 25.0, vx=0.85 * pcfg.max_shot_speed)])
+    # moderate power that stops before the far rail (clean read, no bounce).
+    table = TableState([_ball(0, 5.0, 25.0, vx=0.4 * pcfg.max_shot_speed)])
     physics.simulate(table, pcfg, record_frames=False)
     b = table.by_number(0)
-    dist = b.pos[0] - 10.0
+    dist = b.pos[0] - 5.0
     bounced = b.pos[0] >= C.TABLE_LENGTH - C.BALL_RADIUS - 0.5
-    print(f"  stopping distance @ 0.85 power: {dist:.1f} table units (bounced={bounced})")
+    print(f"  stopping distance @ 0.4 power: {dist:.1f} table units (bounced={bounced})")
     assert not bounced, "test shot hit the far rail; lower the power"
     assert dist > C.TABLE_LENGTH * 0.4, "shot suspiciously short — recalibrate friction"
 

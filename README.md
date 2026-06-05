@@ -5,7 +5,8 @@ A GamePigeon-style **8-ball pool game in Python**, built as the foundation for a
 
 - **Engine** (`pool/engine/`): numpy-only, deterministic, headless 2D pool physics
   + full 8-ball rules. No pygame — the future RL env imports only this.
-- **UI** (`pool/ui/`): a pygame window to play with a mouse. *(in progress)*
+- **UI** (`pool/ui/`): a pygame window to play with a mouse. **Playable** —
+  `python -m pool.ui.app`.
 - **RL** (`pool/env.py`): a Gymnasium environment over the engine. *(planned)*
 
 See [CLAUDE.md](CLAUDE.md) for architecture and decisions, [PLAN.md](PLAN.md) for the
@@ -33,4 +34,5 @@ python -m pool.ui.app
 
 ## Status
 
-Engine + rules complete and tested. pygame UI is the next milestone.
+Engine + rules + playable pygame UI complete and tested. The Gymnasium RL
+environment is the next milestone.

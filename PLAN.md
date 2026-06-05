@@ -12,9 +12,9 @@ headlessly before any pygame work.
 | P2 | Rack + events wired into `simulate_shot` | ✅ done |
 | P3 | Rules state machine + `PoolGame` facade + `sanity_rules` | ✅ done |
 | P4 | Headless self-play + bench + pytest suite | ✅ done |
-| P5 | pygame rendering + input (playable game) | ▶ next |
-| P6 | Aim guideline (reflections + ghost ball) + HUD/polish | pending |
-| P7 | Gymnasium RL env; enable english; physics speedup; 8-ball+ | deferred |
+| P5 | pygame rendering + input (playable game) | ✅ done |
+| P6 | Aim guideline (reflections + ghost ball) + HUD/polish | ✅ done |
+| P7 | Gymnasium RL env; enable english; physics speedup; 8-ball+ | ▶ next |
 
 ## P5 — pygame UI (next)
 

@@ -74,8 +74,11 @@ CUSHIONS: list[Cushion] = _build_cushions()
 
 
 def point_in_kitchen(p: np.ndarray) -> bool:
-    """True if ``p`` is behind the head string (the break/scratch placement zone)."""
-    return float(p[0]) < C.HEAD_STRING_X
+    """True if ``p`` is behind the head string (the break/scratch placement zone).
+
+    On-the-line placement counts as legal (the usual convention).
+    """
+    return float(p[0]) <= C.HEAD_STRING_X + C.EPS
 
 
 def point_on_table(p: np.ndarray, radius: float = C.BALL_RADIUS) -> bool:
