@@ -14,20 +14,11 @@ import {
   takeShot,
 } from "@/lib/api";
 import { traceAim } from "@/lib/geometry";
-import {
-  COLORS,
-  HUD_H,
-  RAIL,
-  SCALE,
-  ballFace,
-  layout,
-  toPx,
-  toTable,
-} from "@/lib/theme";
+import { COLORS, RAIL, SCALE, ballFace, layout, toPx, toTable } from "@/lib/theme";
 
-const PULL_PX = 240; // mouse drag distance for full power
-const SPIN_STEP = 0.1;
+const PULL_PX = 220; // drag distance for full power (felt drag)
 const FRAME_STEP = 2; // animation playback speed (frames per tick)
+const TAP_PX = 7; // movement under this is a tap, not a drag
 
 type Mode = "loading" | "placing" | "aiming" | "animating" | "over";
 
@@ -38,9 +29,11 @@ interface Scene {
   state: GameState | null;
   mode: Mode;
   aimAngle: number;
+  locked: boolean; // aim direction frozen — ready to charge power
   power: number;
   charging: boolean;
   pressPx: Vec;
+  moved: number; // px traveled since press (tap vs drag)
   spin: Vec;
   cueFromHand: boolean;
   frames: (Vec | null)[][];
@@ -64,9 +57,11 @@ export default function PoolTable() {
     state: null,
     mode: "loading",
     aimAngle: 0,
+    locked: false,
     power: 0,
     charging: false,
     pressPx: [0, 0],
+    moved: 0,
     spin: [0, 0],
     cueFromHand: false,
     frames: [],
@@ -76,28 +71,57 @@ export default function PoolTable() {
     mouse: [0, 0],
     busy: false,
   });
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-  const [err, setErr] = useState<string>("");
 
-  // ---- helpers ---------------------------------------------------------- //
+  // chrome state (HTML overlays read these; canvas reads sceneRef)
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [err, setErr] = useState("");
+  const [uiMode, setUiMode] = useState<Mode>("loading");
+  const [locked, setLockedUi] = useState(false);
+  const [power, setPowerUi] = useState(0);
+  const [spin, setSpinUi] = useState<Vec>([0, 0]);
+  const [spinOpen, setSpinOpen] = useState(false);
+  const [current, setCurrent] = useState<"p1" | "p2">("p1");
+  const [result, setResult] = useState<GameState["result"]>("ongoing");
+  const [groups, setGroups] = useState<{ p1: string; p2: string }>({ p1: "open", p2: "open" });
+  const [foul, setFoul] = useState<string | null>(null);
+  const [ballInHand, setBallInHand] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [dims, setDims] = useState({ w: 377, h: 702 });
+
+  function syncChrome() {
+    const s = sceneRef.current;
+    setUiMode(s.mode);
+    setLockedUi(s.locked);
+    setPowerUi(s.power);
+    setSpinUi([s.spin[0], s.spin[1]]);
+    if (s.state) {
+      setCurrent(s.state.current);
+      setResult(s.state.result);
+      setGroups(s.state.groups);
+      setFoul(s.state.foul);
+      setBallInHand(s.state.ball_in_hand);
+    }
+  }
+
+  // ---- turn lifecycle --------------------------------------------------- //
   function enterTurn(state: GameState) {
     const s = sceneRef.current;
     s.state = state;
     s.aimAngle = 0;
+    s.locked = false;
     s.power = 0;
     s.charging = false;
     s.spin = [0, 0];
     s.cueFromHand = false;
     s.frames = [];
     s.frameIndex = 0;
+    setSpinOpen(false);
     if (state.result !== "ongoing") {
       s.mode = "over";
-      return;
-    }
-    if (state.ball_in_hand) {
+    } else if (state.ball_in_hand) {
       const cue = cueBall(state);
       if (cue) {
-        cue.state = "on_table"; // may have been pocketed on a scratch
+        cue.state = "on_table";
         if (state.kitchen_only) {
           cue.x = (s.cfg?.head_string_x ?? 25) * 0.6;
           cue.y = (s.cfg?.table.width ?? 50) / 2;
@@ -110,6 +134,7 @@ export default function PoolTable() {
     } else {
       s.mode = "aiming";
     }
+    syncChrome();
   }
 
   function legalPlace(pos: Vec): boolean {
@@ -128,18 +153,26 @@ export default function PoolTable() {
 
   async function shoot() {
     const s = sceneRef.current;
-    if (!s.state || s.busy) return;
+    if (!s.state || s.busy || s.power <= 0.05) return;
     const cue = cueBall(s.state);
     const input = {
       angle: s.aimAngle,
       power: s.power,
-      spin: s.spin,
+      spin: [s.spin[0], s.spin[1]] as Vec,
       cue_ball_pos: s.cueFromHand && cue ? ([cue.x, cue.y] as Vec) : null,
     };
     s.busy = true;
     try {
       const { shot, state } = await takeShot(s.gameId, input);
-      startAnimation(shot, state);
+      s.frames = shot.frames;
+      s.ballOrder = shot.ball_order;
+      s.frameIndex = 0;
+      s.pendingState = state;
+      s.mode = "animating";
+      s.charging = false;
+      s.power = 0;
+      s.locked = false;
+      syncChrome();
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -147,17 +180,9 @@ export default function PoolTable() {
     }
   }
 
-  function startAnimation(shot: Shot, state: GameState) {
-    const s = sceneRef.current;
-    s.frames = shot.frames;
-    s.ballOrder = shot.ball_order;
-    s.frameIndex = 0;
-    s.pendingState = state;
-    s.mode = "animating";
-  }
-
   async function doNewGame() {
     const s = sceneRef.current;
+    setMenuOpen(false);
     try {
       if (s.gameId) {
         const { state } = await resetGame(s.gameId);
@@ -172,6 +197,13 @@ export default function PoolTable() {
     }
   }
 
+  // ---- power control (left slider + felt drag) -------------------------- //
+  function setPower(p: number) {
+    const s = sceneRef.current;
+    s.power = Math.max(0, Math.min(1, p));
+    setPowerUi(s.power);
+  }
+
   // ---- mount ------------------------------------------------------------ //
   useEffect(() => {
     let cancelled = false;
@@ -179,10 +211,14 @@ export default function PoolTable() {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const onMove = (e: MouseEvent) => {
-      const s = sceneRef.current;
+    const localPx = (e: PointerEvent): Vec => {
       const rect = canvas.getBoundingClientRect();
-      const px: Vec = [e.clientX - rect.left, e.clientY - rect.top];
+      return [e.clientX - rect.left, e.clientY - rect.top];
+    };
+
+    const onMove = (e: PointerEvent) => {
+      const s = sceneRef.current;
+      const px = localPx(e);
       s.mouse = px;
       if (!s.state) return;
       if (s.mode === "placing") {
@@ -194,63 +230,74 @@ export default function PoolTable() {
             cue.y = cand[1];
           }
         }
-      } else if (s.mode === "aiming") {
-        if (s.charging) {
-          const d = Math.hypot(px[0] - s.pressPx[0], px[1] - s.pressPx[1]);
-          s.power = Math.min(1, d / PULL_PX);
-        } else {
-          const cue = cueBall(s.state);
-          if (cue) {
-            const t = toTable(px);
-            const dx = t[0] - cue.x;
-            const dy = t[1] - cue.y;
-            if (Math.hypot(dx, dy) > 1e-6) s.aimAngle = Math.atan2(dy, dx);
-          }
+        return;
+      }
+      if (s.mode !== "aiming") return;
+      if (s.charging) {
+        // dragging on the felt to build power
+        s.moved = Math.hypot(px[0] - s.pressPx[0], px[1] - s.pressPx[1]);
+        setPower(s.moved / PULL_PX);
+      } else if (!s.locked) {
+        // free-aim: point the cue from the cue ball toward the cursor
+        const cue = cueBall(s.state);
+        if (cue) {
+          const t = toTable(px);
+          const dx = t[0] - cue.x;
+          const dy = t[1] - cue.y;
+          if (Math.hypot(dx, dy) > 1e-6) s.aimAngle = Math.atan2(dy, dx);
         }
       }
     };
 
-    const onDown = (e: MouseEvent) => {
-      if (e.button !== 0) return;
+    const onDown = (e: PointerEvent) => {
       const s = sceneRef.current;
-      const rect = canvas.getBoundingClientRect();
-      const px: Vec = [e.clientX - rect.left, e.clientY - rect.top];
+      if (!s.state) return;
+      const px = localPx(e);
+      s.pressPx = px;
+      s.moved = 0;
+      if (s.mode === "placing") return; // placement happens on up (tap)
+      if (s.mode === "aiming") {
+        canvas.setPointerCapture(e.pointerId);
+        if (s.locked) s.charging = true; // locked → start charging power
+      }
+    };
+
+    const onUp = (e: PointerEvent) => {
+      const s = sceneRef.current;
+      if (!s.state) return;
+      const px = localPx(e);
+      const moved = Math.hypot(px[0] - s.pressPx[0], px[1] - s.pressPx[1]);
       if (s.mode === "placing") {
-        if (legalPlace(toTable(px))) {
+        if (moved < TAP_PX && legalPlace(toTable(px))) {
           s.cueFromHand = true;
           s.mode = "aiming";
+          s.locked = false;
+          syncChrome();
         }
-      } else if (s.mode === "aiming") {
-        s.charging = true;
-        s.pressPx = px;
+        return;
       }
-    };
-
-    const onUp = (e: MouseEvent) => {
-      if (e.button !== 0) return;
-      const s = sceneRef.current;
-      if (s.mode === "aiming" && s.charging) {
-        s.charging = false;
-        if (s.power > 0.05) shoot();
-        else s.power = 0;
-      }
-    };
-
-    const onKey = (e: KeyboardEvent) => {
-      const s = sceneRef.current;
-      if (e.key === "r" && s.mode === "over") doNewGame();
       if (s.mode !== "aiming") return;
-      if (e.key === "ArrowLeft") s.spin[0] = Math.max(-1, s.spin[0] - SPIN_STEP);
-      else if (e.key === "ArrowRight") s.spin[0] = Math.min(1, s.spin[0] + SPIN_STEP);
-      else if (e.key === "ArrowUp") s.spin[1] = Math.min(1, s.spin[1] + SPIN_STEP);
-      else if (e.key === "ArrowDown") s.spin[1] = Math.max(-1, s.spin[1] - SPIN_STEP);
+      if (s.charging) {
+        s.charging = false;
+        if (s.power > 0.05) {
+          shoot();
+        } else {
+          // a tap while locked → unlock to re-aim
+          s.locked = false;
+          setPower(0);
+          syncChrome();
+        }
+      } else if (moved < TAP_PX) {
+        // tap on felt while unlocked → lock the aim
+        s.locked = true;
+        syncChrome();
+      }
     };
 
-    canvas.addEventListener("mousemove", onMove);
-    canvas.addEventListener("mousedown", onDown);
-    window.addEventListener("mouseup", onUp);
-    window.addEventListener("keydown", onKey);
-    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("pointermove", onMove);
+    canvas.addEventListener("pointerdown", onDown);
+    canvas.addEventListener("pointerup", onUp);
+    canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
     (async () => {
       try {
@@ -264,6 +311,7 @@ export default function PoolTable() {
         canvas.style.height = `${lay.height}px`;
         const ctx = canvas.getContext("2d")!;
         ctx.scale(dpr, dpr);
+        setDims({ w: lay.width, h: lay.height });
 
         const s = sceneRef.current;
         s.cfg = cfg;
@@ -293,10 +341,9 @@ export default function PoolTable() {
     return () => {
       cancelled = true;
       cancelAnimationFrame(raf);
-      canvas.removeEventListener("mousemove", onMove);
-      canvas.removeEventListener("mousedown", onDown);
-      window.removeEventListener("mouseup", onUp);
-      window.removeEventListener("keydown", onKey);
+      canvas.removeEventListener("pointermove", onMove);
+      canvas.removeEventListener("pointerdown", onDown);
+      canvas.removeEventListener("pointerup", onUp);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -320,33 +367,279 @@ export default function PoolTable() {
     drawTable(ctx, s);
     if (s.mode === "animating") drawAnimationFrame(ctx, s);
     else if (s.state) drawBalls(ctx, s, s.state.balls);
-
     if (s.mode === "aiming" && s.state) drawAim(ctx, s);
     if (s.mode === "placing") drawPlacing(ctx, s);
-    drawHud(ctx, s);
-    if (s.mode === "over") drawOver(ctx, s);
   }
 
+  // ---- HTML control handlers -------------------------------------------- //
+  const sliderRef = useRef<HTMLDivElement>(null);
+  function sliderPower(clientY: number): number {
+    const el = sliderRef.current;
+    if (!el) return 0;
+    const r = el.getBoundingClientRect();
+    return (clientY - r.top) / r.height;
+  }
+  function onSliderDown(e: React.PointerEvent) {
+    const s = sceneRef.current;
+    if (s.mode !== "aiming") return;
+    s.locked = true;
+    s.charging = true;
+    setLockedUi(true);
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    setPower(sliderPower(e.clientY));
+  }
+  function onSliderMove(e: React.PointerEvent) {
+    const s = sceneRef.current;
+    if (!s.charging) return;
+    setPower(sliderPower(e.clientY));
+  }
+  function onSliderUp() {
+    const s = sceneRef.current;
+    if (!s.charging) return;
+    s.charging = false;
+    if (s.power > 0.05) shoot();
+    else {
+      s.locked = false;
+      setLockedUi(false);
+      setPower(0);
+    }
+  }
+
+  function setSpin(v: Vec) {
+    const s = sceneRef.current;
+    s.spin = [Math.max(-1, Math.min(1, v[0])), Math.max(-1, Math.min(1, v[1]))];
+    setSpinUi([s.spin[0], s.spin[1]]);
+  }
+
+  const aimable = uiMode === "aiming";
+  const showWaiting = uiMode === "animating";
+
   return (
-    <div>
-      <div className="toolbar">
-        <button onClick={doNewGame}>New game</button>
-        <span className="sub">
-          {status === "error"
-            ? `backend error — is the API running on :8000? (${err})`
-            : status === "loading"
-              ? "connecting to engine…"
-              : ""}
-        </span>
+    <div className="stage" style={{ maxWidth: dims.w + 168 }}>
+      {/* top: avatars */}
+      <div className="avatars" style={{ width: dims.w }}>
+        <Avatar name="You" emoji="🙂" active={current === "p1"} side="left" />
+        <Avatar name="" emoji="😎" active={current === "p2"} side="right" />
       </div>
-      <canvas ref={canvasRef} />
+
+      <div className="play-row" style={{ height: dims.h }}>
+        {/* left gutter: power slider with cue stick (off the table) */}
+        <div className="rail-side">
+          <div
+            ref={sliderRef}
+            className={`power-rail ${aimable ? "" : "disabled"}`}
+            onPointerDown={onSliderDown}
+            onPointerMove={onSliderMove}
+            onPointerUp={onSliderUp}
+          >
+            <div className="cue-stick" style={{ top: `calc(${power * 100}% - 8px)` }} />
+          </div>
+        </div>
+
+        {/* table */}
+        <div className="table-wrap" style={{ width: dims.w, height: dims.h }}>
+          <canvas ref={canvasRef} />
+
+          {showWaiting && (
+            <div className="banner">WAITING FOR OPPONENT…</div>
+          )}
+
+          {uiMode === "over" && (
+            <div className="overlay">
+              <div className="big">
+                {result === "p1_win" ? "You win!" : result === "p2_win" ? "Opponent wins!" : ""}
+              </div>
+              <button className="pill" onClick={doNewGame}>
+                Play again
+              </button>
+            </div>
+          )}
+
+          {spinOpen && (
+            <SpinOverlay
+              spin={spin}
+              onChange={setSpin}
+              onClose={() => setSpinOpen(false)}
+            />
+          )}
+
+          {status !== "ready" && (
+            <div className="overlay">
+              <div className="big">
+                {status === "error" ? "Backend offline" : "Connecting…"}
+              </div>
+              {status === "error" && <div className="small">{err || "start the API on :8000"}</div>}
+            </div>
+          )}
+        </div>
+
+        {/* right gutter: spin / english button (off the table) */}
+        <div className="spin-side">
+          <button
+            className="spin-btn"
+            disabled={!aimable}
+            onClick={() => setSpinOpen((o) => !o)}
+            title="english / spin"
+          >
+            <span
+              className="spin-dot"
+              style={{
+                left: `calc(50% + ${spin[0] * 14}px)`,
+                top: `calc(50% - ${spin[1] * 14}px)`,
+              }}
+            />
+          </button>
+        </div>
+      </div>
+
+      {/* bottom: gear + status + help */}
+      <div className="bottom-bar" style={{ width: dims.w }}>
+        <button className="round" onClick={() => setMenuOpen((o) => !o)}>
+          ⚙
+        </button>
+        <div className="turn-pill">
+          {result !== "ongoing"
+            ? "Game over"
+            : ballInHand
+              ? "Ball in hand"
+              : foul
+                ? `Foul: ${foul}`
+                : aimable
+                  ? locked
+                    ? "Pull the cue to shoot"
+                    : "Tap the table to lock your aim"
+                  : uiMode === "placing"
+                    ? "Tap a legal spot to place the cue ball"
+                    : ""}
+        </div>
+        <button className="round" onClick={() => setMenuOpen((o) => !o)}>
+          ?
+        </button>
+      </div>
+
+      {menuOpen && (
+        <div className="menu">
+          <div className="menu-row">
+            P1: {groups.p1} · P2: {groups.p2}
+          </div>
+          <button className="pill" onClick={doNewGame}>
+            New game
+          </button>
+          <div className="menu-help">
+            Move to aim · tap the felt to lock the aim · pull the cue stick on the
+            left for power, release to shoot · tap the cue-ball button for spin.
+          </div>
+          <button className="pill ghost" onClick={() => setMenuOpen(false)}>
+            Close
+          </button>
+        </div>
+      )}
     </div>
   );
 }
 
 // --------------------------------------------------------------------------- //
-// Pure drawing helpers (operate on the canvas + scene; no React)
+// Avatar chrome
 // --------------------------------------------------------------------------- //
+function Avatar({
+  name,
+  emoji,
+  active,
+  side,
+}: {
+  name: string;
+  emoji: string;
+  active: boolean;
+  side: "left" | "right";
+}) {
+  return (
+    <div className={`avatar ${side} ${active ? "active" : ""}`}>
+      {name && <div className="avatar-name">{name}</div>}
+      <div className="avatar-face">{emoji}</div>
+      <div className={`turn-ring ${active ? "on" : ""}`} />
+    </div>
+  );
+}
+
+// --------------------------------------------------------------------------- //
+// Spin overlay — the enlarged cue ball; drag the contact point.
+// --------------------------------------------------------------------------- //
+function SpinOverlay({
+  spin,
+  onChange,
+  onClose,
+}: {
+  spin: Vec;
+  onChange: (v: Vec) => void;
+  onClose: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const dragging = useRef(false);
+
+  function fromEvent(clientX: number, clientY: number) {
+    const el = ref.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const rad = r.width / 2;
+    let nx = (clientX - cx) / rad;
+    let ny = -(clientY - cy) / rad;
+    const m = Math.hypot(nx, ny);
+    if (m > 1) {
+      nx /= m;
+      ny /= m;
+    }
+    onChange([nx, ny]);
+  }
+
+  return (
+    <div className="spin-overlay" onPointerDown={onClose}>
+      <div
+        ref={ref}
+        className="spin-ball"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          dragging.current = true;
+          (e.target as HTMLElement).setPointerCapture(e.pointerId);
+          fromEvent(e.clientX, e.clientY);
+        }}
+        onPointerMove={(e) => {
+          if (dragging.current) fromEvent(e.clientX, e.clientY);
+        }}
+        onPointerUp={() => {
+          dragging.current = false;
+        }}
+      >
+        <span className="spin-cross-h" />
+        <span className="spin-cross-v" />
+        <span
+          className="spin-contact"
+          style={{
+            left: `calc(50% + ${spin[0] * 42}%)`,
+            top: `calc(50% - ${spin[1] * 42}%)`,
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+// --------------------------------------------------------------------------- //
+// Canvas drawing helpers (pure; operate on ctx + scene)
+// --------------------------------------------------------------------------- //
+function roundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+}
+
 function diamond(ctx: CanvasRenderingContext2D, cx: number, cy: number, size: number) {
   ctx.beginPath();
   ctx.moveTo(cx, cy - size);
@@ -357,62 +650,148 @@ function diamond(ctx: CanvasRenderingContext2D, cx: number, cy: number, size: nu
   ctx.fill();
 }
 
+const CD = 8; // cushion depth (px)
+const CAP = 7; // cream jaw cap length (px)
+const GAP_C = 4.2; // corner pocket gap (table units)
+const GAP_S = 3.4; // side pocket gap (table units)
+
 function drawTable(ctx: CanvasRenderingContext2D, s: Scene) {
   const cfg = s.cfg!;
   const lay = s.lay!;
-  ctx.fillStyle = COLORS.bg;
-  ctx.fillRect(0, 0, lay.width, lay.height);
+  ctx.clearRect(0, 0, lay.width, lay.height);
 
-  ctx.fillStyle = COLORS.rail;
-  roundRect(ctx, 0, 0, lay.width, lay.playH + 2 * RAIL, 18);
+  // wood frame
+  const wg = ctx.createLinearGradient(0, 0, lay.width, lay.height);
+  wg.addColorStop(0, COLORS.woodLight);
+  wg.addColorStop(0.5, COLORS.wood);
+  wg.addColorStop(1, COLORS.woodDark);
+  ctx.fillStyle = wg;
+  roundRect(ctx, 0, 0, lay.width, lay.height, 30);
   ctx.fill();
-  ctx.strokeStyle = COLORS.railLight;
-  ctx.lineWidth = 3;
-  roundRect(ctx, 1.5, 1.5, lay.width - 3, lay.playH + 2 * RAIL - 3, 16);
+
+  // felt
+  const fx = RAIL;
+  const fy = RAIL;
+  ctx.save();
+  roundRect(ctx, fx, fy, lay.playW, lay.playH, 10);
+  ctx.clip();
+  const fg = ctx.createRadialGradient(
+    fx + lay.playW / 2,
+    fy + lay.playH / 2,
+    20,
+    fx + lay.playW / 2,
+    fy + lay.playH / 2,
+    Math.max(lay.playW, lay.playH) * 0.75,
+  );
+  fg.addColorStop(0, COLORS.feltLight);
+  fg.addColorStop(1, COLORS.felt);
+  ctx.fillStyle = fg;
+  ctx.fillRect(fx, fy, lay.playW, lay.playH);
+
+  // head string (kitchen line)
+  const hy = toPx([cfg.head_string_x, 0])[1];
+  ctx.strokeStyle = COLORS.feltLine;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(fx, hy);
+  ctx.lineTo(fx + lay.playW, hy);
   ctx.stroke();
+  ctx.restore();
 
-  ctx.fillStyle = COLORS.felt;
-  ctx.fillRect(RAIL, RAIL, lay.playW, lay.playH);
-  ctx.strokeStyle = COLORS.feltDark;
-  ctx.lineWidth = 2;
-  ctx.strokeRect(RAIL, RAIL, lay.playW, lay.playH);
+  drawCushions(ctx, cfg);
+  drawPockets(ctx, cfg);
+  drawDiamonds(ctx, cfg, lay);
+}
 
-  // diamonds
-  ctx.fillStyle = COLORS.diamond;
-  for (let i = 1; i < 8; i++) {
-    if (i === 4) continue;
-    const x = toPx([(cfg.table.length * i) / 8, 0])[0];
-    diamond(ctx, x, RAIL / 2, 4);
-    diamond(ctx, x, RAIL + lay.playH + RAIL / 2, 4);
+// Green cushions running along each rail, broken at the pockets, with cream
+// "jaw" caps at the ends near each pocket mouth.
+function drawCushions(ctx: CanvasRenderingContext2D, cfg: Config) {
+  const L = cfg.table.length;
+  const W = cfg.table.width;
+
+  const bar = (x: number, y: number, w: number, h: number) => {
+    ctx.fillStyle = COLORS.feltDark;
+    roundRect(ctx, x, y, w, h, 3);
+    ctx.fill();
+  };
+  const cap = (x: number, y: number, w: number, h: number) => {
+    ctx.fillStyle = COLORS.jaw;
+    roundRect(ctx, x, y, w, h, 2);
+    ctx.fill();
+    ctx.fillStyle = COLORS.jawShade;
+    roundRect(ctx, x, y + h - 2, w, 2, 1);
+    ctx.fill();
+  };
+
+  // vertical edges (long rails): left ty=0, right ty=W
+  for (const ty of [0, W]) {
+    const edgeX = toPx([0, ty])[0];
+    const inward = ty === 0 ? 1 : -1;
+    const x = inward === 1 ? edgeX : edgeX - CD;
+    // two segments: corner..side and side..corner (in table-x)
+    const segs: [number, number][] = [
+      [GAP_C, L / 2 - GAP_S],
+      [L / 2 + GAP_S, L - GAP_C],
+    ];
+    for (const [a, b] of segs) {
+      const yA = toPx([a, ty])[1];
+      const yB = toPx([b, ty])[1];
+      const top = Math.min(yA, yB);
+      const bot = Math.max(yA, yB);
+      bar(x, top + CAP, CD, bot - top - 2 * CAP);
+      cap(x, top, CD, CAP);
+      cap(x, bot - CAP, CD, CAP);
+    }
   }
-  for (let j = 1; j < 4; j++) {
-    const y = toPx([0, (cfg.table.width * j) / 4])[1];
-    diamond(ctx, RAIL / 2, y, 4);
-    diamond(ctx, RAIL + lay.playW + RAIL / 2, y, 4);
-  }
 
-  // pockets
+  // horizontal edges (short rails): top tx=L, bottom tx=0
+  for (const tx of [L, 0]) {
+    const edgeY = toPx([tx, 0])[1];
+    const inward = tx === L ? 1 : -1; // felt is below the top rail, above the bottom
+    const y = inward === 1 ? edgeY : edgeY - CD;
+    const xA = toPx([tx, GAP_C])[0];
+    const xB = toPx([tx, W - GAP_C])[0];
+    const left = Math.min(xA, xB);
+    const right = Math.max(xA, xB);
+    bar(left + CAP, y, right - left - 2 * CAP, CD);
+    cap(left, y, CAP, CD);
+    cap(right - CAP, y, CAP, CD);
+  }
+}
+
+function drawPockets(ctx: CanvasRenderingContext2D, cfg: Config) {
   for (const p of cfg.pockets) {
     const [cx, cy] = toPx(p);
-    const r = p.r * SCALE * 1.25;
-    ctx.fillStyle = COLORS.pocketRim;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r + 2, 0, Math.PI * 2);
-    ctx.fill();
+    const corner = (p.x === 0 || p.x === cfg.table.length) && (p.y === 0 || p.y === cfg.table.width);
+    const r = (corner ? 1.7 : 1.5) * cfg.ball_radius * SCALE;
     ctx.fillStyle = COLORS.pocket;
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
     ctx.fill();
   }
+}
 
-  // head string
-  const hx = toPx([cfg.head_string_x, 0])[0];
-  ctx.strokeStyle = COLORS.feltDark;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(hx, RAIL);
-  ctx.lineTo(hx, RAIL + lay.playH);
-  ctx.stroke();
+function drawDiamonds(
+  ctx: CanvasRenderingContext2D,
+  cfg: Config,
+  lay: ReturnType<typeof layout>,
+) {
+  ctx.fillStyle = COLORS.diamond;
+  const L = cfg.table.length;
+  const W = cfg.table.width;
+  // along the long (vertical) rails: 3 per side (skip the side pocket at 1/2)
+  for (let i = 1; i < 8; i++) {
+    if (i === 4) continue;
+    const y = toPx([(L * i) / 8, 0])[1];
+    diamond(ctx, RAIL / 2, y, 3);
+    diamond(ctx, RAIL + lay.playW + RAIL / 2, y, 3);
+  }
+  // along the short (horizontal) rails: 3 per side
+  for (let j = 1; j < 4; j++) {
+    const x = toPx([0, (W * j) / 4])[0];
+    diamond(ctx, x, RAIL / 2, 3);
+    diamond(ctx, x, RAIL + lay.playH + RAIL / 2, 3);
+  }
 }
 
 function drawBall(
@@ -426,12 +805,12 @@ function drawBall(
   // shadow
   ctx.fillStyle = "rgba(0,0,0,0.35)";
   ctx.beginPath();
-  ctx.arc(px + 2, py + 3, ballPx, 0, Math.PI * 2);
+  ctx.arc(px + 1.5, py + 2.5, ballPx, 0, Math.PI * 2);
   ctx.fill();
 
   const face = ballFace(num);
   if (isStripe) {
-    ctx.fillStyle = "#f5f5f5";
+    ctx.fillStyle = "#f4f1ea";
     ctx.beginPath();
     ctx.arc(px, py, ballPx, 0, Math.PI * 2);
     ctx.fill();
@@ -449,24 +828,36 @@ function drawBall(
     ctx.fill();
   }
 
-  // highlight
-  ctx.fillStyle = "rgba(255,255,255,0.25)";
-  ctx.beginPath();
-  ctx.arc(px - ballPx * 0.3, py - ballPx * 0.35, Math.max(1.5, ballPx / 4), 0, Math.PI * 2);
-  ctx.fill();
-
+  // number circle
   if (num !== 0) {
-    ctx.fillStyle = "#fafafa";
+    ctx.fillStyle = "#fbfbfb";
     ctx.beginPath();
-    ctx.arc(px, py, ballPx * 0.5, 0, Math.PI * 2);
+    ctx.arc(px, py, ballPx * 0.52, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = "#141414";
-    ctx.font = `bold ${Math.round(ballPx)}px system-ui, sans-serif`;
+    ctx.fillStyle = "#161616";
+    ctx.font = `bold ${Math.round(ballPx * 0.95)}px system-ui, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(String(num), px, py + 0.5);
   }
-  ctx.strokeStyle = "rgba(0,0,0,0.3)";
+
+  // glossy highlight
+  const hl = ctx.createRadialGradient(
+    px - ballPx * 0.35,
+    py - ballPx * 0.4,
+    1,
+    px - ballPx * 0.35,
+    py - ballPx * 0.4,
+    ballPx * 1.1,
+  );
+  hl.addColorStop(0, "rgba(255,255,255,0.55)");
+  hl.addColorStop(0.5, "rgba(255,255,255,0.0)");
+  ctx.fillStyle = hl;
+  ctx.beginPath();
+  ctx.arc(px, py, ballPx, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = "rgba(0,0,0,0.25)";
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.arc(px, py, ballPx, 0, Math.PI * 2);
@@ -500,15 +891,19 @@ function drawAnimationFrame(ctx: CanvasRenderingContext2D, s: Scene) {
 function drawAim(ctx: CanvasRenderingContext2D, s: Scene) {
   const cue = cueBall(s.state!);
   if (!cue) return;
+  const ballPx = s.lay!.ballPx;
   const { points, ghost, targetDir } = traceAim(
     s.cfg!,
     s.state!.balls,
     [cue.x, cue.y],
     s.aimAngle,
   );
+
+  // aim line
   if (points.length >= 2) {
     ctx.strokeStyle = COLORS.line;
     ctx.lineWidth = 2;
+    ctx.setLineDash(s.locked ? [] : [7, 6]);
     ctx.beginPath();
     const p0 = toPx(points[0]);
     ctx.moveTo(p0[0], p0[1]);
@@ -517,16 +912,19 @@ function drawAim(ctx: CanvasRenderingContext2D, s: Scene) {
       ctx.lineTo(p[0], p[1]);
     }
     ctx.stroke();
+    ctx.setLineDash([]);
   }
+
+  // ghost ball + target direction
   if (ghost) {
     const [gx, gy] = toPx(ghost);
-    ctx.strokeStyle = COLORS.line;
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(255,255,255,0.85)";
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.arc(gx, gy, s.lay!.ballPx, 0, Math.PI * 2);
+    ctx.arc(gx, gy, ballPx, 0, Math.PI * 2);
     ctx.stroke();
     if (targetDir) {
-      const end: Vec = [ghost[0] + targetDir[0] * 12, ghost[1] + targetDir[1] * 12];
+      const end: Vec = [ghost[0] + targetDir[0] * 10, ghost[1] + targetDir[1] * 10];
       const e = toPx(end);
       ctx.strokeStyle = COLORS.target;
       ctx.beginPath();
@@ -535,64 +933,45 @@ function drawAim(ctx: CanvasRenderingContext2D, s: Scene) {
       ctx.stroke();
     }
   }
-  // cue stick
-  const d: Vec = [Math.cos(s.aimAngle), Math.sin(s.aimAngle)];
+
+  // cue stick behind the cue ball, pulled back by power
   const [cx, cy] = toPx(cue);
-  const gap = s.lay!.ballPx + s.power * 12 * SCALE + 4;
-  const tip: Vec = [cx - d[0] * gap, cy - d[1] * gap];
-  const butt: Vec = [tip[0] - d[0] * 130, tip[1] - d[1] * 130];
-  ctx.strokeStyle = "#3c2814";
-  ctx.lineWidth = 7;
+  const p1 = toPx([cue.x + Math.cos(s.aimAngle), cue.y + Math.sin(s.aimAngle)]);
+  let dx = p1[0] - cx;
+  let dy = p1[1] - cy;
+  const dm = Math.hypot(dx, dy) || 1;
+  dx /= dm;
+  dy /= dm;
+  const gap = ballPx + 6 + s.power * 70;
+  const tip: Vec = [cx - dx * gap, cy - dy * gap];
+  const butt: Vec = [tip[0] - dx * 150, tip[1] - dy * 150];
+  ctx.lineCap = "round";
+  ctx.strokeStyle = COLORS.cueStickDark;
+  ctx.lineWidth = 6;
   ctx.beginPath();
-  ctx.moveTo(tip[0], tip[1]);
+  ctx.moveTo(tip[0] - dx * 70, tip[1] - dy * 70);
   ctx.lineTo(butt[0], butt[1]);
   ctx.stroke();
-  ctx.strokeStyle = "#cdaa6e";
+  ctx.strokeStyle = COLORS.cueStick;
   ctx.lineWidth = 6;
   ctx.beginPath();
   ctx.moveTo(tip[0], tip[1]);
-  ctx.lineTo(tip[0] - d[0] * 70, tip[1] - d[1] * 70);
+  ctx.lineTo(tip[0] - dx * 70, tip[1] - dy * 70);
   ctx.stroke();
-
-  drawPowerMeter(ctx, s);
-  drawSpin(ctx, s);
-}
-
-function drawPowerMeter(ctx: CanvasRenderingContext2D, s: Scene) {
-  const lay = s.lay!;
-  const x = 14;
-  const y = RAIL;
-  const w = 16;
-  const h = lay.playH;
-  ctx.fillStyle = COLORS.powerBg;
-  roundRect(ctx, x, y, w, h, 6);
-  ctx.fill();
-  const fh = h * s.power;
-  ctx.fillStyle = COLORS.powerFg;
-  roundRect(ctx, x, y + h - fh, w, fh, 6);
-  ctx.fill();
-}
-
-function drawSpin(ctx: CanvasRenderingContext2D, s: Scene) {
-  const lay = s.lay!;
-  const cx = lay.width - 44;
-  const cy = lay.height - HUD_H / 2;
-  const r = 24;
-  ctx.fillStyle = "#f0f0f0";
+  ctx.strokeStyle = COLORS.cueTip;
+  ctx.lineWidth = 6;
   ctx.beginPath();
-  ctx.arc(cx, cy, r, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = "#888";
-  ctx.lineWidth = 1;
+  ctx.moveTo(tip[0], tip[1]);
+  ctx.lineTo(tip[0] + dx * 4, tip[1] + dy * 4);
   ctx.stroke();
-  ctx.fillStyle = "#c83232";
+  ctx.lineCap = "butt";
+
+  // aim handle on the cue ball (the little ring + ticks)
+  ctx.strokeStyle = "rgba(255,255,255,0.9)";
+  ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.arc(cx + s.spin[0] * (r - 5), cy - s.spin[1] * (r - 5), 5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = COLORS.textDim;
-  ctx.font = "12px system-ui, sans-serif";
-  ctx.textAlign = "center";
-  ctx.fillText("spin", cx, cy - r - 8);
+  ctx.arc(cx, cy, ballPx + 3, 0, Math.PI * 2);
+  ctx.stroke();
 }
 
 function drawPlacing(ctx: CanvasRenderingContext2D, s: Scene) {
@@ -601,15 +980,12 @@ function drawPlacing(ctx: CanvasRenderingContext2D, s: Scene) {
   const cue = cueBall(s.state!);
   if (!cue) return;
   const [cx, cy] = toPx(cue);
-  ctx.strokeStyle = ok ? "#5ac85a" : "#d24646";
+  drawBall(ctx, 0, cx, cy, s.lay!.ballPx, false);
+  ctx.strokeStyle = ok ? "#7ee07e" : "#e05a5a";
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.arc(cx, cy, s.lay!.ballPx + 3, 0, Math.PI * 2);
+  ctx.arc(cx, cy, s.lay!.ballPx + 4, 0, Math.PI * 2);
   ctx.stroke();
-  ctx.fillStyle = COLORS.text;
-  ctx.font = "16px system-ui, sans-serif";
-  ctx.textAlign = "left";
-  ctx.fillText("place the cue ball — click a legal spot", RAIL, 18);
 }
 
 function legalPlaceStatic(s: Scene, pos: Vec): boolean {
@@ -623,60 +999,4 @@ function legalPlaceStatic(s: Scene, pos: Vec): boolean {
     if (Math.hypot(pos[0] - b.x, pos[1] - b.y) < 2 * r) return false;
   }
   return true;
-}
-
-function drawHud(ctx: CanvasRenderingContext2D, s: Scene) {
-  const lay = s.lay!;
-  const st = s.state;
-  const y0 = RAIL * 2 + lay.playH;
-  ctx.fillStyle = "#121214";
-  ctx.fillRect(0, y0, lay.width, HUD_H);
-  if (!st) return;
-
-  const turn = st.current === "p1" ? "Player 1" : "Player 2";
-  ctx.fillStyle = COLORS.text;
-  ctx.textAlign = "left";
-  ctx.font = "bold 22px system-ui, sans-serif";
-  ctx.fillText(`${turn}'s turn`, 16, y0 + 30);
-  ctx.font = "15px system-ui, sans-serif";
-  ctx.fillStyle = COLORS.textDim;
-  ctx.fillText(`P1: ${st.groups.p1}`, 16, y0 + 54);
-  ctx.fillText(`P2: ${st.groups.p2}`, 150, y0 + 54);
-
-  let msg = "";
-  if (st.foul) msg = `FOUL: ${st.foul}`;
-  else if (st.ball_in_hand) msg = "ball in hand" + (st.kitchen_only ? " (kitchen)" : "");
-  if (msg) {
-    ctx.fillStyle = COLORS.foul;
-    ctx.textAlign = "right";
-    ctx.font = "15px system-ui, sans-serif";
-    ctx.fillText(msg, lay.width - 110, y0 + 30);
-  }
-}
-
-function drawOver(ctx: CanvasRenderingContext2D, s: Scene) {
-  const lay = s.lay!;
-  const st = s.state!;
-  ctx.fillStyle = "rgba(0,0,0,0.6)";
-  ctx.fillRect(0, 0, lay.width, lay.height);
-  const who = st.result === "p1_win" ? "Player 1 wins!" : "Player 2 wins!";
-  ctx.fillStyle = "#fff";
-  ctx.textAlign = "center";
-  ctx.font = "bold 34px system-ui, sans-serif";
-  ctx.fillText(who, lay.width / 2, lay.height / 2 - 16);
-  ctx.font = "18px system-ui, sans-serif";
-  ctx.fillStyle = "#ddd";
-  ctx.fillText("press R or New game to play again", lay.width / 2, lay.height / 2 + 22);
-}
-
-function roundRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number,
-) {
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, r);
 }
